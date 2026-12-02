@@ -67,6 +67,8 @@ func (c *Client) ChatStream(
 			Method:          http.MethodPost,
 			Headers:         headers,
 			MaxAttempts:     options.MaxAttempts,
+			MaxReconnects:   options.MaxReconnects,
+			LastEventID:     options.LastEventID,
 			BodyProperties:  options.BodyProperties,
 			QueryParameters: options.QueryParameters,
 			Client:          options.HTTPClient,

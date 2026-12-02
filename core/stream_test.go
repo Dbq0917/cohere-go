@@ -35,6 +35,18 @@ type TestStreamMessage struct {
 	Tokens *int   `json:"tokens,omitempty"`
 }
 
+type unexpectedEOFReader struct {
+	reader io.Reader
+}
+
+func (r *unexpectedEOFReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if err == io.EOF {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 func TestSseStreamReader_TerminatorHandling(t *testing.T) {
 	tests := []struct {
 		desc          string
@@ -581,6 +593,114 @@ func TestStream_ContextCancellation(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Recv did not unblock after context cancellation within 5 seconds")
 	}
+}
+
+func TestStream_ReconnectAfterUnexpectedEOF(t *testing.T) {
+	first := &http.Response{
+		StatusCode: http.StatusOK,
+		Body: io.NopCloser(&unexpectedEOFReader{
+			reader: strings.NewReader("id: 1\nretry: 20\ndata: {\"content\":\"first\"}\n\n"),
+		}),
+	}
+
+	var (
+		reconnectCalls int
+		resumeID       string
+		reconnectDelay time.Duration
+	)
+	reconnectAt := time.Now()
+	reconnect := func(_ context.Context, lastEventID string) (*http.Response, error) {
+		reconnectCalls++
+		resumeID = lastEventID
+		reconnectDelay = time.Since(reconnectAt)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				"id: 1\ndata: {\"content\":\"replayed\"}\n\n" +
+					"id: 2\ndata: {\"content\":\"second\"}\n\n" +
+					"data: [DONE]\n\n",
+			)),
+		}, nil
+	}
+
+	stream := NewStream[TestMessage](context.Background(), first,
+		WithFormat(StreamFormatSSE),
+		WithTerminator("[DONE]"),
+		WithReconnect(reconnect),
+	)
+	defer func() { _ = stream.Close() }()
+
+	event, err := stream.RecvEvent()
+	require.NoError(t, err)
+	assert.Equal(t, "first", event.Data.Content)
+	assert.Equal(t, "1", stream.LastEventID())
+
+	// The next read hits io.ErrUnexpectedEOF, reconnects from event 1, and
+	// skips the replayed event 1 before returning event 2.
+	reconnectAt = time.Now()
+	event, err = stream.RecvEvent()
+	require.NoError(t, err)
+	assert.Equal(t, "second", event.Data.Content)
+	assert.Equal(t, "2", event.ID)
+	assert.Equal(t, 1, reconnectCalls)
+	assert.Equal(t, "1", resumeID)
+	assert.GreaterOrEqual(t, reconnectDelay, 15*time.Millisecond)
+
+	_, err = stream.RecvEvent()
+	assert.Equal(t, io.EOF, err)
+}
+
+func TestStream_CancelRetainsLastEventID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("id: 1\nretry: 100\ndata: {\"content\":\"first\"}\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	resp, err := http.Get(server.URL)
+	require.NoError(t, err)
+
+	stream := NewStream[TestMessage](ctx, resp,
+		WithFormat(StreamFormatSSE),
+		WithLastEventID("0"),
+	)
+
+	event, err := stream.RecvEvent()
+	require.NoError(t, err)
+	assert.Equal(t, "first", event.Data.Content)
+	assert.Equal(t, "1", stream.LastEventID())
+	assert.Equal(t, 100, stream.Retry())
+
+	cancel()
+	_, err = stream.RecvEvent()
+	assert.Error(t, err)
+	assert.Equal(t, "1", stream.LastEventID())
+	assert.Equal(t, 100, stream.Retry())
+	_ = stream.Close()
+
+	resumed := &http.Response{
+		StatusCode: http.StatusOK,
+		Body: io.NopCloser(strings.NewReader(
+			"id: 1\ndata: {\"content\":\"replayed\"}\n\n" +
+				"id: 2\ndata: {\"content\":\"second\"}\n\n",
+		)),
+	}
+	resumedStream := NewStream[TestMessage](context.Background(), resumed,
+		WithFormat(StreamFormatSSE),
+		WithLastEventID(stream.LastEventID()),
+	)
+	defer func() { _ = resumedStream.Close() }()
+
+	event, err = resumedStream.RecvEvent()
+	require.NoError(t, err)
+	assert.Equal(t, "second", event.Data.Content)
+	assert.Equal(t, "2", event.ID)
 }
 
 func TestStream_HeartbeatOnlyCancellation(t *testing.T) {

@@ -35,9 +35,11 @@ type RequestOptions struct {
 	BodyProperties  map[string]interface{}
 	QueryParameters url.Values
 	MaxAttempts     uint
+	MaxReconnects   uint
 	MaxBufSize      int
 	Token           string
 	ClientName      *string
+	LastEventID     string
 
 	// NoAuth records that the caller explicitly asked for no authentication, e.g. by passing
 	// option.WithToken(""). It distinguishes an intentionally empty token from an unset one,
@@ -79,6 +81,9 @@ func (r *RequestOptions) ToHeader() http.Header {
 	}
 	if r.ClientName != nil {
 		header.Set("X-Client-Name", fmt.Sprintf("%v", *r.ClientName))
+	}
+	if r.LastEventID != "" {
+		header.Set("Last-Event-ID", r.LastEventID)
 	}
 	return header
 }
@@ -146,6 +151,15 @@ func (m *MaxAttemptsOption) applyRequestOptions(opts *RequestOptions) {
 	opts.MaxAttempts = m.MaxAttempts
 }
 
+// MaxReconnectsOption implements the RequestOption interface.
+type MaxReconnectsOption struct {
+	MaxReconnects uint
+}
+
+func (m *MaxReconnectsOption) applyRequestOptions(opts *RequestOptions) {
+	opts.MaxReconnects = m.MaxReconnects
+}
+
 // MaxBufSizeOption implements the RequestOption interface.
 type MaxBufSizeOption struct {
 	MaxBufSize int
@@ -176,4 +190,13 @@ type ClientNameOption struct {
 
 func (c *ClientNameOption) applyRequestOptions(opts *RequestOptions) {
 	opts.ClientName = c.ClientName
+}
+
+// LastEventIDOption implements the RequestOption interface.
+type LastEventIDOption struct {
+	LastEventID string
+}
+
+func (l *LastEventIDOption) applyRequestOptions(opts *RequestOptions) {
+	opts.LastEventID = l.LastEventID
 }

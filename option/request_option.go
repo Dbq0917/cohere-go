@@ -63,6 +63,22 @@ func WithMaxAttempts(attempts uint) *core.MaxAttemptsOption {
 	}
 }
 
+// WithMaxReconnects configures the maximum number of stream reconnection
+// attempts after unexpected disconnects.
+func WithMaxReconnects(attempts uint) *core.MaxReconnectsOption {
+	return &core.MaxReconnectsOption{
+		MaxReconnects: attempts,
+	}
+}
+
+// WithLastEventID resumes a stream after the given SSE event ID by sending
+// the Last-Event-ID header on the first request and skipping replayed events.
+func WithLastEventID(eventID string) *core.LastEventIDOption {
+	return &core.LastEventIDOption{
+		LastEventID: eventID,
+	}
+}
+
 // WithMaxStreamBufSize configures the maximum buffer size for streaming responses.
 // This controls the maximum size of a single message (in bytes) that the stream
 // can process. By default, this is set to 1MB.

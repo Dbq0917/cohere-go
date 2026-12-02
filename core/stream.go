@@ -10,7 +10,9 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 )
 
 type StreamFormat string
@@ -34,14 +36,42 @@ const (
 const (
 	defaultMaxBufSize  = 1024 * 1024 // 1MB
 	defaultInitBufSize = 4096        // Initial buffer allocation; grows as needed up to maxBufSize.
+
+	// defaultMaxReconnects is the number of times a stream will attempt to
+	// reconnect after an unexpected disconnect when no explicit limit is configured.
+	defaultMaxReconnects = 3
+
+	// defaultReconnectDelay is the first backoff delay used when the server
+	// has not sent an SSE retry field.
+	defaultReconnectDelay = 1000 * time.Millisecond
+	maxReconnectDelay     = 60000 * time.Millisecond
 )
 
 // Stream represents a stream of messages sent from a server.
 type Stream[T any] struct {
-	reader   streamReader
-	closer   *onceCloser
-	stopFunc func() bool
+	ctx       context.Context
+	options   *streamOptions
+	reader    streamReader
+	closer    *onceCloser
+	stopFunc  func() bool
+	closed    bool
+	closeCh   chan struct{}
+	closeOnce sync.Once
+
+	reconnect        StreamReconnectFunc
+	maxReconnects    uint
+	reconnectAttempt uint
+
+	lastEventID     string
+	lastDeliveredID string
+	deliveredIDs    map[string]struct{}
+	lastRetry       int
+	hasRetry        bool
 }
+
+// StreamReconnectFunc opens a new response for a stream that was interrupted.
+// lastEventID is the checkpoint the server should resume from.
+type StreamReconnectFunc func(ctx context.Context, lastEventID string) (*http.Response, error)
 
 // StreamOption adapts the behavior of the Stream.
 type StreamOption func(*streamOptions)
@@ -105,6 +135,41 @@ func WithMaxBufSize(size int) StreamOption {
 	}
 }
 
+// WithReconnect configures how the stream opens a new connection after an
+// unexpected disconnect. The callback is invoked with the most recently
+// observed event ID and must return a successful streaming response.
+func WithReconnect(reconnect StreamReconnectFunc) StreamOption {
+	return func(opts *streamOptions) {
+		opts.reconnect = reconnect
+	}
+}
+
+// WithReconnectFunc is an alias for WithReconnect.
+func WithReconnectFunc(reconnect StreamReconnectFunc) StreamOption {
+	return WithReconnect(reconnect)
+}
+
+// WithLastEventID initializes the stream's resume checkpoint. Events whose
+// ID is at or before this checkpoint are treated as replayed and skipped.
+func WithLastEventID(lastEventID string) StreamOption {
+	return func(opts *streamOptions) {
+		opts.lastEventID = lastEventID
+	}
+}
+
+// WithResumeFromEventID is an alias for WithLastEventID.
+func WithResumeFromEventID(lastEventID string) StreamOption {
+	return WithLastEventID(lastEventID)
+}
+
+// WithMaxReconnects limits how many times the stream may reconnect after
+// unexpected disconnects. Zero uses the default limit.
+func WithMaxReconnects(maxReconnects uint) StreamOption {
+	return func(opts *streamOptions) {
+		opts.maxReconnects = maxReconnects
+	}
+}
+
 // SseEventMeta holds SSE metadata fields shared by StreamEvent and StreamEventRaw.
 type SseEventMeta struct {
 	ID    string
@@ -132,14 +197,32 @@ func NewStream[T any](ctx context.Context, response *http.Response, opts ...Stre
 	for _, opt := range opts {
 		opt(options)
 	}
+	if options.lastEventID == "" && response.Request != nil {
+		options.lastEventID = response.Request.Header.Get("Last-Event-ID")
+	}
+	if options.maxReconnects == 0 {
+		options.maxReconnects = defaultMaxReconnects
+	}
+	deliveredIDs := make(map[string]struct{})
+	if options.lastEventID != "" {
+		deliveredIDs[options.lastEventID] = struct{}{}
+	}
 	closer := newOnceCloser(response.Body)
 	stop := context.AfterFunc(ctx, func() {
 		_ = closer.Close()
 	})
 	return &Stream[T]{
-		reader:   newStreamReader(response.Body, options),
-		closer:   closer,
-		stopFunc: stop,
+		ctx:             ctx,
+		options:         options,
+		reader:          newStreamReader(response.Body, options),
+		closer:          closer,
+		stopFunc:        stop,
+		closeCh:         make(chan struct{}),
+		reconnect:       options.reconnect,
+		maxReconnects:   options.maxReconnects,
+		lastEventID:     options.lastEventID,
+		lastDeliveredID: options.lastEventID,
+		deliveredIDs:    deliveredIDs,
 	}
 }
 
@@ -147,11 +230,11 @@ func NewStream[T any](ctx context.Context, response *http.Response, opts ...Stre
 // all the messages have been read.
 func (s *Stream[T]) Recv() (T, error) {
 	var value T
-	bytes, err := s.reader.ReadFromStream()
+	event, err := s.readEvent()
 	if err != nil {
 		return value, err
 	}
-	if err := json.Unmarshal(bytes, &value); err != nil {
+	if err := json.Unmarshal(event.Data, &value); err != nil {
 		return value, err
 	}
 	return value, nil
@@ -162,24 +245,28 @@ func (s *Stream[T]) Recv() (T, error) {
 // This is useful when the stream may contain data that requires custom
 // parsing or error handling.
 func (s *Stream[T]) RecvRaw() ([]byte, error) {
-	bytes, err := s.reader.ReadFromStream()
+	event, err := s.readEvent()
 	if err != nil {
 		return nil, err
 	}
-	return bytes, nil
+	return event.Data, nil
 }
 
 // Close closes the Stream.
 func (s *Stream[T]) Close() error {
+	s.closeOnce.Do(func() {
+		s.closed = true
+		close(s.closeCh)
+	})
 	if s.stopFunc != nil {
 		s.stopFunc()
 	}
 	return s.closer.Close()
 }
 
-// recvSseEvent reads the next SSE event with metadata, falling back to
+// readEventOnce reads the next SSE event with metadata, falling back to
 // ReadFromStream for non-SSE readers.
-func (s *Stream[T]) recvSseEvent() (*SseEvent, error) {
+func (s *Stream[T]) readEventOnce() (*SseEvent, error) {
 	if reader, ok := s.reader.(sseEventReader); ok {
 		return reader.ReadEvent()
 	}
@@ -190,6 +277,178 @@ func (s *Stream[T]) recvSseEvent() (*SseEvent, error) {
 	return &SseEvent{Data: data}, nil
 }
 
+// readEvent reads the next non-replayed event. When the reader fails with
+// a recoverable network error, it reconnects from the last observed event ID
+// before trying again.
+func (s *Stream[T]) readEvent() (*SseEvent, error) {
+	for {
+		event, err := s.readEventOnce()
+		if err != nil {
+			s.observeReaderState()
+			if s.reconnectable(err) {
+				if reconnectErr := s.reconnectStream(err); reconnectErr != nil {
+					return nil, reconnectErr
+				}
+				continue
+			}
+			return nil, err
+		}
+		s.observeEvent(event)
+		if s.isReplayed(event) {
+			continue
+		}
+		s.rememberDelivered(event)
+		return event, nil
+	}
+}
+
+// observeEvent records checkpoint metadata even for events that will be
+// skipped, so a later reconnect resumes from the furthest server position.
+func (s *Stream[T]) observeEvent(event *SseEvent) {
+	if event.hasID {
+		s.lastEventID = event.ID
+		if event.ID == "" {
+			s.lastDeliveredID = ""
+			clear(s.deliveredIDs)
+		}
+	}
+	if event.hasRetry {
+		s.lastRetry = event.Retry
+		s.hasRetry = true
+	}
+	s.observeReaderState()
+}
+
+func (s *Stream[T]) observeReaderState() {
+	if reader, ok := s.reader.(sseEventReader); ok {
+		if id := reader.LastEventID(); id != "" {
+			s.lastEventID = id
+		}
+		if retry, ok := reader.Retry(); ok {
+			s.lastRetry = retry
+			s.hasRetry = true
+		}
+	}
+}
+
+func (s *Stream[T]) rememberDelivered(event *SseEvent) {
+	if event.ID != "" {
+		s.lastDeliveredID = event.ID
+		s.deliveredIDs[event.ID] = struct{}{}
+	}
+}
+
+func (s *Stream[T]) isReplayed(event *SseEvent) bool {
+	if event.ID == "" || s.lastDeliveredID == "" {
+		return false
+	}
+	if _, ok := s.deliveredIDs[event.ID]; ok {
+		return true
+	}
+	last, err := strconv.ParseInt(s.lastDeliveredID, 10, 64)
+	if err != nil {
+		return false
+	}
+	current, err := strconv.ParseInt(event.ID, 10, 64)
+	if err != nil {
+		return false
+	}
+	return current <= last
+}
+
+func (s *Stream[T]) reconnectable(err error) bool {
+	if s.closed || s.reconnect == nil || s.ctx == nil {
+		return false
+	}
+	if s.ctx.Err() != nil {
+		return false
+	}
+	if err == nil ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if strings.Contains(err.Error(), "unexpected EOF") {
+		return true
+	}
+	// Any other read failure while the context is still live is treated as a
+	// transport failure. The reconnect limit prevents permanent errors from
+	// retrying forever.
+	return true
+}
+
+func (s *Stream[T]) reconnectStream(cause error) error {
+	if s.reconnectAttempt >= s.maxReconnects {
+		return cause
+	}
+
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+
+	if s.stopFunc != nil {
+		s.stopFunc()
+		s.stopFunc = nil
+	}
+	_ = s.closer.Close()
+
+	delay := s.reconnectDelay()
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-s.closeCh:
+			return errors.New("stream closed")
+		case <-timer.C:
+		}
+	}
+	if s.closed {
+		return errors.New("stream closed")
+	}
+
+	response, err := s.reconnect(s.ctx, s.lastEventID)
+	if err != nil {
+		return err
+	}
+	if response == nil || response.Body == nil {
+		return errors.New("stream reconnect: empty response")
+	}
+	if response.StatusCode != 0 && (response.StatusCode < 200 || response.StatusCode >= 300) {
+		_ = response.Body.Close()
+		return fmt.Errorf("stream reconnect: unexpected status code %d", response.StatusCode)
+	}
+
+	s.reconnectAttempt++
+	s.reader = newStreamReader(response.Body, s.options)
+	closer := newOnceCloser(response.Body)
+	s.closer = closer
+	s.stopFunc = context.AfterFunc(s.ctx, func() {
+		_ = closer.Close()
+	})
+	return nil
+}
+
+func (s *Stream[T]) reconnectDelay() time.Duration {
+	if s.hasRetry {
+		return time.Duration(s.lastRetry) * time.Millisecond
+	}
+	attempt := s.reconnectAttempt
+	if attempt > 6 {
+		attempt = 6
+	}
+	delay := defaultReconnectDelay << attempt
+	if delay > maxReconnectDelay {
+		delay = maxReconnectDelay
+	}
+	return delay
+}
+
 // RecvEvent reads the next event from the stream, including SSE metadata
 // (id, event type, retry). Returns io.EOF when all events have been read.
 //
@@ -197,7 +456,7 @@ func (s *Stream[T]) recvSseEvent() (*SseEvent, error) {
 // metadata fields will always be zero-valued.
 func (s *Stream[T]) RecvEvent() (StreamEvent[T], error) {
 	var result StreamEvent[T]
-	event, err := s.recvSseEvent()
+	event, err := s.readEvent()
 	if err != nil {
 		return result, err
 	}
@@ -212,7 +471,7 @@ func (s *Stream[T]) RecvEvent() (StreamEvent[T], error) {
 // including SSE metadata. Returns io.EOF when all events have been read.
 func (s *Stream[T]) RecvEventRaw() (StreamEventRaw, error) {
 	var result StreamEventRaw
-	event, err := s.recvSseEvent()
+	event, err := s.readEvent()
 	if err != nil {
 		return result, err
 	}
@@ -228,10 +487,26 @@ func (s *Stream[T]) RecvEventRaw() (StreamEventRaw, error) {
 // This works regardless of whether Recv or RecvEvent is used to consume
 // the stream — the ID is tracked at the reader level.
 func (s *Stream[T]) LastEventID() string {
+	if s.lastEventID != "" {
+		return s.lastEventID
+	}
 	if reader, ok := s.reader.(sseEventReader); ok {
 		return reader.LastEventID()
 	}
 	return ""
+}
+
+// Retry returns the most recent reconnection time advertised by the server.
+func (s *Stream[T]) Retry() int {
+	if s.hasRetry {
+		return s.lastRetry
+	}
+	return 0
+}
+
+// LastRetry is an alias for Retry.
+func (s *Stream[T]) LastRetry() int {
+	return s.Retry()
 }
 
 // streamReader reads data from a stream.
@@ -244,6 +519,7 @@ type sseEventReader interface {
 	streamReader
 	ReadEvent() (*SseEvent, error)
 	LastEventID() string
+	Retry() (int, bool)
 }
 
 // newStreamReader returns a new streamReader based on the given
@@ -358,6 +634,9 @@ type streamOptions struct {
 	format             StreamFormat
 	maxBufSize         int
 	eventDiscriminator string
+	reconnect          StreamReconnectFunc
+	lastEventID        string
+	maxReconnects      uint
 }
 
 func (s *streamOptions) isEmpty() bool {
@@ -394,6 +673,8 @@ type SseStreamReader struct {
 	scanner     *bufio.Scanner
 	options     *streamOptions
 	lastEventID string
+	lastRetry   int
+	hasRetry    bool
 
 	// Precomputed discriminator injection patterns (empty if no discriminator configured).
 	discriminatorQuotedField []byte // e.g. `"type"`
@@ -460,6 +741,10 @@ func (s *SseStreamReader) nextEvent() (*SseEvent, error) {
 			if event.hasID {
 				s.lastEventID = event.ID
 			}
+			if event.hasRetry {
+				s.lastRetry = event.Retry
+				s.hasRetry = true
+			}
 			if event.size() > s.options.maxBufSize {
 				return nil, errors.New("SseStreamReader.ReadFromStream: buffer limit exceeded")
 			}
@@ -473,6 +758,10 @@ func (s *SseStreamReader) nextEvent() (*SseEvent, error) {
 	// EOF — return any accumulated event
 	if event.hasID {
 		s.lastEventID = event.ID
+	}
+	if event.hasRetry {
+		s.lastRetry = event.Retry
+		s.hasRetry = true
 	}
 	if len(event.Data) > 0 || event.hasID || event.Event != "" {
 		return &event, nil
@@ -513,6 +802,11 @@ func (s *SseStreamReader) LastEventID() string {
 	return s.lastEventID
 }
 
+// Retry returns the most recently received retry value and whether one was set.
+func (s *SseStreamReader) Retry() (int, bool) {
+	return s.lastRetry, s.hasRetry
+}
+
 func (s *SseStreamReader) parseSseLine(line []byte, event *SseEvent) {
 	if bytes.HasPrefix(line, sseCommentPrefix) {
 		return
@@ -532,6 +826,7 @@ func (s *SseStreamReader) parseSseLine(line []byte, event *SseEvent) {
 	} else if value, ok := s.tryParseField(line, sseRetryPrefix, sseRetryPrefixNoSpace); ok {
 		if n, err := strconv.Atoi(string(bytes.TrimSpace(value))); err == nil && n >= 0 {
 			event.Retry = n
+			event.hasRetry = true
 		}
 	}
 }
@@ -642,8 +937,9 @@ func jsonContainsTopLevelKey(data []byte, keyCheck []byte, keyCheckSp []byte) bo
 
 type SseEvent struct {
 	SseEventMeta
-	Data  []byte
-	hasID bool
+	Data     []byte
+	hasID    bool
+	hasRetry bool
 }
 
 var (

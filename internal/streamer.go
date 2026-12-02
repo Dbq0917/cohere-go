@@ -38,6 +38,8 @@ type StreamParams struct {
 	Delimiter          string
 	Terminator         string
 	MaxAttempts        uint
+	MaxReconnects      uint
+	LastEventID        string
 	Headers            http.Header
 	BodyProperties     map[string]interface{}
 	QueryParameters    url.Values
@@ -52,6 +54,16 @@ type StreamParams struct {
 // Stream issues an API streaming call according to the given stream parameters.
 func (s *Streamer[T]) Stream(ctx context.Context, params *StreamParams) (*core.Stream[T], error) {
 	url := buildURL(params.URL, params.QueryParameters)
+	if params.Headers == nil {
+		params.Headers = make(http.Header)
+	}
+	initialEventID := params.LastEventID
+	if initialEventID == "" {
+		initialEventID = params.Headers.Get("Last-Event-ID")
+	}
+	if params.LastEventID != "" {
+		params.Headers.Set("Last-Event-ID", params.LastEventID)
+	}
 	req, err := newRequest(
 		ctx,
 		url,
@@ -120,6 +132,50 @@ func (s *Streamer[T]) Stream(ctx context.Context, params *StreamParams) (*core.S
 	}
 	if params.MaxBufSize > 0 {
 		opts = append(opts, core.WithMaxBufSize(params.MaxBufSize))
+	}
+	if initialEventID != "" {
+		opts = append(opts, core.WithLastEventID(initialEventID))
+	}
+	if params.MaxReconnects > 0 {
+		opts = append(opts, core.WithMaxReconnects(params.MaxReconnects))
+	}
+	if params.Format == core.StreamFormatSSE {
+		opts = append(opts, core.WithReconnect(func(reconnectCtx context.Context, lastEventID string) (*http.Response, error) {
+			reconnectHeaders := params.Headers.Clone()
+			if lastEventID != "" {
+				reconnectHeaders.Set("Last-Event-ID", lastEventID)
+			} else {
+				reconnectHeaders.Del("Last-Event-ID")
+			}
+			reconnectReq, err := newRequest(
+				reconnectCtx,
+				url,
+				params.Method,
+				reconnectHeaders,
+				params.Request,
+				params.BodyProperties,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if err := reconnectCtx.Err(); err != nil {
+				return nil, err
+			}
+			resp, err := s.retrier.Run(
+				client.Do,
+				reconnectReq,
+				params.ErrorDecoder,
+				retryOptions...,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				defer func() { _ = resp.Body.Close() }()
+				return nil, decodeError(resp, params.ErrorDecoder)
+			}
+			return resp, nil
+		}))
 	}
 
 	return core.NewStream[T](ctx, resp, opts...), nil
